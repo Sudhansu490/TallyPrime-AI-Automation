@@ -1,0 +1,6 @@
+alert.env
+state.sqlite3
+bill_alert.log
+bill_alert.lock
+__pycache__/
+dump.txt
