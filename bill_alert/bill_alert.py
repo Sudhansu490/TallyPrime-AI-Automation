@@ -1,4 +1,4 @@
-"""Email an alert when TallyPrime generates an e-way bill or an e-invoice (IRN).
+"""Email an alert when TallyPrime generates an e-way bill or an e-invoice (IRN). One email per bill.
 
 Standalone, standard library only. READ ONLY toward TallyPrime: it only sends Export requests.
 
@@ -14,6 +14,8 @@ Settings come from environment variables or an `alert.env` file next to this scr
 from __future__ import annotations
 
 import argparse
+import base64
+import json
 import logging
 import os
 import re
@@ -107,7 +109,7 @@ def load_config() -> Config:
 # ---------------------------------------------------------------- TallyPrime (read only)
 
 METHODS = ("Date", "VoucherNumber", "VoucherTypeName", "PartyLedgerName", "GUID", "MasterID",
-           "IsCancelled", "IRN", "IRNAckNo", "IRNAckDate", "EWayBillDetails", "AllLedgerEntries")
+           "IsCancelled", "IRN", "IRNAckNo", "IRNAckDate", "IRNQRCode", "EWayBillDetails", "AllLedgerEntries")
 
 
 def build_request(company: str, start: date, end: date) -> str:
@@ -148,6 +150,24 @@ def decode(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def build_company_request() -> str:
+    """The companies currently open in TallyPrime (read only)."""
+    return (
+        "<ENVELOPE><HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE>"
+        "<ID>BillAlertCompanies</ID></HEADER><BODY><DESC><STATICVARIABLES>"
+        "<SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES><TDL><TDLMESSAGE>"
+        '<COLLECTION NAME="BillAlertCompanies" ISINITIALIZE="Yes"><TYPE>Company</TYPE>'
+        "<NATIVEMETHOD>Name</NATIVEMETHOD></COLLECTION></TDLMESSAGE></TDL></DESC></BODY></ENVELOPE>"
+    )
+
+
+def parse_companies(xml_text: str) -> list[str]:
+    root = ET.fromstring(clean_xml(xml_text))
+    # <CMPINFO> also holds a bare <COMPANY>0</COMPANY> counter; real companies carry a NAME.
+    names = ((c.get("NAME") or c.findtext("NAME") or "").strip() for c in root.iter("COMPANY"))
+    return [n for n in dict.fromkeys(names) if n]
+
+
 _BAD_ENTITY = re.compile(r"&#(?:x[0-9a-fA-F]+|\d+);")
 _BAD_CHARS = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
@@ -173,6 +193,7 @@ class Bill:
     guid: str
     irn: str
     ewb: str
+    generated: datetime | None = None   # when the e-invoice / e-way bill was generated
 
 
 def _first(v: ET.Element, wanted: set[str]) -> str:
@@ -200,6 +221,27 @@ def _amount(v: ET.Element, party: str) -> Decimal | None:
     return max((abs(a) for _, a in entries), default=None)
 
 
+def irn_time(v: ET.Element) -> datetime | None:
+    """Generation time of the e-invoice, read from the government-signed QR code (field IrnDt)."""
+    token = _first(v, {"IRNQRCODE"})
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        data = claims["data"]
+        data = json.loads(data) if isinstance(data, str) else data
+        return datetime.strptime(data["IrnDt"], "%Y-%m-%d %H:%M:%S")
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def ewb_time(details: ET.Element) -> datetime | None:
+    """Time TallyPrime recorded for the e-way bill (UPDATEDDATE, yyyymmddHHMMSSmmm)."""
+    try:
+        return datetime.strptime((details.findtext("UPDATEDDATE") or "").strip()[:14], "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+
+
 def parse_bills(xml_text: str) -> list[Bill]:
     root = ET.fromstring(clean_xml(xml_text))
     bills: list[Bill] = []
@@ -211,10 +253,11 @@ def parse_bills(xml_text: str) -> list[Bill]:
             continue
         irn = _first(v, {"IRN"})
         # TallyPrime stores the e-way bill number as BILLNUMBER inside EWAYBILLDETAILS.LIST (empty list = none).
-        ewb = ""
+        ewb, ewb_at = "", None
         for details in v.iter("EWAYBILLDETAILS.LIST"):
             ewb = (details.findtext("BILLNUMBER") or "").strip()
             if ewb:
+                ewb_at = ewb_time(details)
                 break
         party = (v.findtext("PARTYLEDGERNAME") or "").strip()
         base = dict(
@@ -224,9 +267,9 @@ def parse_bills(xml_text: str) -> list[Bill]:
             amount=_amount(v, party), guid=guid, irn=irn, ewb=ewb,
         )
         if ewb:
-            bills.append(Bill(kind="E-Way Bill", number=ewb, **base))
+            bills.append(Bill(kind="E-Way Bill", number=ewb, generated=ewb_at, **base))
         if irn:
-            bills.append(Bill(kind="E-Invoice", number=irn, **base))
+            bills.append(Bill(kind="E-Invoice", number=irn, generated=irn_time(v), **base))
     return bills
 
 
@@ -266,21 +309,30 @@ def format_date(raw: str) -> str:
         return raw
 
 
-def build_email(cfg: Config, bill: Bill, host: str, company: str) -> EmailMessage:
+def format_time(value: datetime | None) -> str:
+    return f"{value:%d-%b-%Y %I:%M %p}" if value else "time not available"
+
+
+def build_email(cfg: Config, documents: list[Bill], host: str, company: str) -> EmailMessage:
+    """One email for one bill; `documents` are its newly generated e-invoice and/or e-way bill."""
+    documents = sorted(documents, key=lambda d: d.kind)          # E-Invoice before E-Way Bill
+    bill = documents[0]
+    kinds = " & ".join(d.kind for d in documents)
     msg = EmailMessage()
     msg["From"] = cfg.mail_from
     msg["To"] = ", ".join(cfg.mail_to)
-    msg["Subject"] = f"{bill.kind} generated – {format_inr(bill.amount)} – {bill.party or bill.voucher_number}"
+    msg["Subject"] = f"{kinds} generated – {format_inr(bill.amount)} – {bill.party or bill.voucher_number}"
     lines = [
-        f"{bill.kind} generated in TallyPrime",
+        f"{kinds} generated in TallyPrime",
         "",
         f"Amount:         {format_inr(bill.amount)}",
         f"Party:          {bill.party or '-'}",
         f"Voucher:        {bill.voucher_type or '-'} no. {bill.voucher_number or '-'}",
-        f"Date:           {format_date(bill.voucher_date)}",
+        f"Invoice date:   {format_date(bill.voucher_date)}",
+        *(f"{d.kind + ' on:':<16}{format_time(d.generated)}" for d in documents),
         f"E-way bill no.: {bill.ewb or '-'}",
         f"IRN:            {bill.irn or '-'}",
-        f"Company:        {company or '(open company)'}",
+        f"Tally company:  {company or '(open company)'}",
         f"Tally host:     {host}",
         f"Detected at:    {datetime.now():%d-%b-%Y %H:%M:%S}",
     ]
@@ -299,14 +351,37 @@ def send_email(cfg: Config, msg: EmailMessage) -> None:
 
 # ---------------------------------------------------------------- one polling cycle
 
+def companies_to_watch(cfg: Config, host: str) -> list[str]:
+    """The companies open on that TallyPrime, limited to those in TALLY_COMPANY if it is set.
+
+    A company that is not open is never queried: TallyPrime stops answering when asked for one."""
+    named = [c for c in cfg.companies if c]
+    try:
+        names = parse_companies(tally_post(host, cfg.port, build_company_request(), cfg.timeout))
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        log.warning("TallyPrime not reachable at %s:%d (%s); will retry next cycle", host, cfg.port, exc)
+        return []
+    except ET.ParseError as exc:
+        log.error("TallyPrime company list at %s could not be read (%s)", host, exc)
+        return []
+    if not names:
+        log.warning("no company is open in TallyPrime at %s", host)
+    if not named:
+        return names
+    opened = {n.casefold(): n for n in names}
+    for company in named:
+        if company.casefold() not in opened:
+            log.info("%s is not open in TallyPrime at %s; its bills are checked once it is opened", company, host)
+    return [opened[c.casefold()] for c in named if c.casefold() in opened]
+
 def run_cycle(cfg: Config, db: sqlite3.Connection, *, send=send_email) -> int:
     """Check every host/company once. Returns the number of alerts mailed."""
     mailed = 0
     end = date.today()
     start = end - timedelta(days=cfg.lookback_days)
     for host in cfg.hosts:
-        for company in cfg.companies:
-            label = f"{host}:{cfg.port} / {company or 'open company'}"
+        for company in companies_to_watch(cfg, host):
+            label = f"{host}:{cfg.port} / {company}"
             try:
                 bills = parse_bills(tally_post(host, cfg.port, build_request(company, start, end), cfg.timeout))
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
@@ -315,29 +390,46 @@ def run_cycle(cfg: Config, db: sqlite3.Connection, *, send=send_email) -> int:
             except ET.ParseError as exc:
                 log.error("TallyPrime answer at %s could not be read (%s)", label, exc)
                 continue
-            seen_before = db.execute("SELECT 1 FROM baseline WHERE host=? AND company=?", (host, company)).fetchone()
             now = datetime.now().isoformat(timespec="seconds")
-            if not seen_before:
-                # First successful read: remember what exists, mail nothing, so old bills do not flood you.
-                for b in bills:
+            if not db.execute("SELECT 1 FROM baseline WHERE host=? AND company=?", (host, company)).fetchone():
+                # First read of this company: remember what existed before the watcher started on this host,
+                # so old bills do not flood you. Anything generated since then is still mailed below.
+                since = db.execute("SELECT MIN(at) FROM baseline WHERE host=?", (host,)).fetchone()[0]
+                since_at = datetime.fromisoformat(since) if since else None
+                old = [b for b in bills if not (since_at and b.generated and b.generated > since_at)]
+                for b in old:
                     db.execute("INSERT OR IGNORE INTO sent VALUES (?,?,?,?,?,?,1)",
                                (b.kind, b.number, host, company, b.guid, now))
                 db.execute("INSERT INTO baseline VALUES (?,?,?)", (host, company, now))
                 db.commit()
-                log.info("%s: first run, recorded %d existing bill(s) without mailing", label, len(bills))
-                continue
+                log.info("%s: first read of this company, recorded %d existing bill(s) without mailing",
+                         label, len(old))
+            vouchers: dict[str, list[Bill]] = {}
             for b in bills:
-                if db.execute("SELECT 1 FROM sent WHERE kind=? AND number=?", (b.kind, b.number)).fetchone():
+                vouchers.setdefault(b.guid, []).append(b)
+            for guid, documents in vouchers.items():
+                new = [d for d in documents
+                       if not db.execute("SELECT 1 FROM sent WHERE kind=? AND number=?", (d.kind, d.number)).fetchone()]
+                if not new:
                     continue
-                try:
-                    send(cfg, build_email(cfg, b, host, company))
-                except Exception as exc:                       # noqa: BLE001 - keep watching; retry next cycle
-                    log.error("email for %s %s failed (%s); will retry next cycle", b.kind, b.number, exc)
-                    continue
-                db.execute("INSERT INTO sent VALUES (?,?,?,?,?,?,0)", (b.kind, b.number, host, company, b.guid, now))
+                # One email per bill: if this voucher was already mailed, a document added later is only recorded.
+                # Whichever Tally system mailed it: both work on the same data, so the voucher GUID is the same.
+                # ('' is the company stored by earlier versions of this script.)
+                alerted = db.execute("SELECT 1 FROM sent WHERE guid=? AND company IN (?, '') AND baseline=0",
+                                     (guid, company)).fetchone()
+                if not alerted:
+                    try:
+                        send(cfg, build_email(cfg, new, host, company))
+                    except Exception as exc:                   # noqa: BLE001 - keep watching; retry next cycle
+                        log.error("email for voucher %s failed (%s); will retry next cycle", new[0].voucher_number, exc)
+                        continue
+                    mailed += 1
+                    log.info("alert mailed: voucher %s (%s) %s", new[0].voucher_number,
+                             ", ".join(d.kind for d in new), format_inr(new[0].amount))
+                for d in new:
+                    db.execute("INSERT OR IGNORE INTO sent VALUES (?,?,?,?,?,?,0)",
+                               (d.kind, d.number, host, company, guid, now))
                 db.commit()
-                mailed += 1
-                log.info("alert mailed: %s %s %s", b.kind, b.number, format_inr(b.amount))
     return mailed
 
 
@@ -381,15 +473,18 @@ def main() -> None:
     cfg = load_config()
 
     if args.dump:
+        open_ones = companies_to_watch(cfg, cfg.hosts[0])
+        if not open_ones:
+            sys.exit("None of the companies to watch is open in TallyPrime.")
         end = date.today()
-        text = tally_post(cfg.hosts[0], cfg.port, build_request(cfg.companies[0], end - timedelta(days=cfg.lookback_days), end),
+        text = tally_post(cfg.hosts[0], cfg.port, build_request(open_ones[0], end - timedelta(days=cfg.lookback_days), end),
                           cfg.timeout)
         print(text)
         return
     if args.test_email:
         sample = Bill("E-Way Bill", "000000000000", "TEST/001", "Sales", date.today().strftime("%Y%m%d"),
                       "Sample Party", Decimal("123456.78"), "test", "", "000000000000")
-        send_email(cfg, build_email(cfg, sample, cfg.hosts[0], cfg.companies[0]))
+        send_email(cfg, build_email(cfg, [sample], cfg.hosts[0], cfg.companies[0]))
         print("Test email sent to", ", ".join(cfg.mail_to))
         return
 

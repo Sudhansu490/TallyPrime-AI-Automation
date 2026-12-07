@@ -112,6 +112,7 @@ src/tally_automation/
 migrations/          Alembic environment and revisions
 tests/               pytest suite (synthetic data only)
 data/                runtime data: database, uploads, logs (gitignored)
+bill_alert/          standalone e-way bill / e-invoice email watcher (see "Bill alert")
 ```
 
 Modules for accounting validation, duplicates, Tally and authentication are added in
@@ -797,6 +798,62 @@ without a matching migration.
 See `.env.example`. Secrets (`SECRET_KEY`, `LLM_API_KEY`, `LLM_API_KEY_SECONDARY`) are read as
 `SecretStr` and never appear in reprs or logs. Never commit `.env`.
 
+## Bill alert (Phase 11)
+
+`bill_alert/` is a small, standalone program (Python standard library only, separate from the web
+application) that emails you when TallyPrime generates an **e-way bill** or an **e-invoice (IRN)**.
+It only sends Export requests to TallyPrime (same read-only rule as the application) and never writes.
+
+**How it works.** Every `ALERT_POLL_SECONDS` it asks TallyPrime, over Tailscale on port 9000, for the vouchers
+of the last `ALERT_LOOKBACK_DAYS` days. A voucher with an `IRN` yields an *E-Invoice* alert; one with a number in
+`EWAYBILLDETAILS.LIST/BILLNUMBER` yields an *E-Way Bill* alert. Cancelled
+vouchers are skipped. **One email per bill**, even when it has both. Each alert is a plain-text email with the amount, party, voucher number and date, e-way
+bill number, IRN, company and Tally host. Subject example: `E-Invoice generated – ₹14,33,524.00 – PARTY NAME`.
+No PDF is attached (TallyPrime cannot return a PDF over its XML interface; the generated copy was removed on request).
+
+| Behaviour | How |
+|---|---|
+| No duplicate emails | `state.sqlite3` remembers every mailed bill, keyed by kind + e-way bill number / IRN (not by host or voucher), so two Tally systems showing the same bill produce one email. A document added later to an already mailed voucher is recorded, not mailed again (both systems must use the same company data) |
+| No flood on first run | The first successful read of each host/company records existing bills without mailing them |
+| Tally closed or unreachable | Logged (`not reachable … will retry`) and retried next cycle; other hosts are still checked. Bills made meanwhile are caught up within the look-back window |
+| Mail failure | The bill is not recorded, so the email is retried next cycle |
+| One copy only | `bill_alert.lock` stops a second copy from starting (it would risk mailing twice) |
+
+**Settings** (environment variables or `bill_alert\alert.env`, copied from `alert.env.example`; git-ignored). `TALLY_HOST`,
+`TALLY_PORT` and `TALLY_COMPANY` fall back to the project's own `.env`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `TALLY_HOSTS` | `TALLY_HOST` | Comma-separated Tally hosts (Tailscale address or name). Replaces `TALLY_HOST`, so list every host |
+| `TALLY_PORT` | `9000` | Same port for every host |
+| `TALLY_COMPANY` | empty | Company name(s), comma-separated; empty = every company open in TallyPrime. Only open companies are read |
+| `ALERT_POLL_SECONDS` | `120` (min 30) | How often to check; `900` for 15 minutes |
+| `ALERT_LOOKBACK_DAYS` | `7` | Days of vouchers (by voucher date) read on each check |
+| `SMTP_HOST` / `SMTP_PORT` | `smtp.gmail.com` / `587` | Mail server (STARTTLS) |
+| `SMTP_USER` / `SMTP_PASSWORD` | – | Gmail address and a 16-character **app password** (2-Step Verification required), never the normal password |
+| `ALERT_FROM` / `ALERT_TO` | `SMTP_USER` | Sender and recipients (comma-separated). Both empty = from and to the same Gmail |
+| `TALLY_TIMEOUT_SECONDS` | `60` | Per-request timeout |
+
+**Run it.**
+
+```powershell
+python bill_alert\bill_alert.py --test-email    # send a sample alert
+python bill_alert\bill_alert.py --dump          # print the XML TallyPrime returns (field names; contains business data)
+python bill_alert\bill_alert.py --once          # one cycle
+python bill_alert\bill_alert.py                 # keep running
+```
+
+**Start with Windows.** In PowerShell opened as administrator, from the project folder:
+`powershell -ExecutionPolicy Bypass -File bill_alert\install-task.ps1` registers `\TallyAutomation\Tally Bill Alert`
+(at startup after 1 minute, current user, no time limit, restarted on failure, project Python). `-Remove` unregisters it.
+After editing `alert.env`, restart the task:
+`Stop-ScheduledTask -TaskPath "\TallyAutomation\" -TaskName "Tally Bill Alert"; Start-ScheduledTask -TaskPath "\TallyAutomation\" -TaskName "Tally Bill Alert"`.
+Log: `bill_alert\bill_alert.log`.
+
+**Adding a second Tally system.** Join it to the tailnet; set TallyPrime to act as Server on port 9000 there; allow TCP 9000 only
+from `100.64.0.0/10` in its firewall; then set `TALLY_HOSTS=100.124.182.62,<its Tailscale IP>` and restart the task.
+The first read of the new host is silent (see above), so add it while no wanted alert is pending.
+
 ## Architectural decisions
 
 | Decision | Reason |
@@ -865,6 +922,9 @@ See `.env.example`. Secrets (`SECRET_KEY`, `LLM_API_KEY`, `LLM_API_KEY_SECONDARY
 | A company restored from a backup keeps the original's GUID | Retrieving the copy's masters replaces the real company's stored masters | After testing in a copy, retrieve the real company's masters again |
 | A voucher changed or deleted in TallyPrime after import is not tracked | The application shows the state at import time | Make corrections in TallyPrime; the marker in the narration links it back |
 | SQLite stores datetimes without an offset | Naive values would reach the browser and be misread as local time | `UtcDateTime` column type stores UTC, always returns UTC-aware values and refuses naive input |
+| Bill alert looks back only `ALERT_LOOKBACK_DAYS` days, by voucher date | A bill for an older-dated voucher, or generated after Tally was closed for longer than the window, is not mailed | Raise `ALERT_LOOKBACK_DAYS` and restart the task |
+| Bill alert checks the number found on the voucher, not the GST portal | A bill made outside TallyPrime (portal or other software) is never seen | Only an e-way bill / e-invoice API (GSP) would cover that |
+| Bill alert has no automated tests in the repository yet | It was verified with a throw-away fake Tally server and fake mail sender, and against real data | Add tests under `tests/` if it grows |
 
 ## TallyPrime connectivity prerequisites (Phase 6)
 
@@ -887,3 +947,4 @@ See `.env.example`. Secrets (`SECRET_KEY`, `LLM_API_KEY`, `LLM_API_KEY_SECONDARY
 8. Approval & controlled import ✅
 9. Dashboard, security & networking ✅
 10. End-to-end testing & deployment ✅
+11. Bill alert: e-way bill / e-invoice email ✅
