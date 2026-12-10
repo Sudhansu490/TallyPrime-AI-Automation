@@ -214,3 +214,16 @@ def test_hallucinated_value_is_invalid_end_to_end(client: TestClient) -> None:
 def test_health_reports_llm_configuration(client: TestClient) -> None:
     body = client.get("/api/v1/health").json()
     assert (body["llm_provider"], body["llm_model"]) == (None, None)
+
+
+def test_reprocess_continues_from_the_pages_already_read(client: TestClient) -> None:
+    document_id = upload(client, text_pdf(STATEMENT_PAGE_1, STATEMENT_PAGE_2), "bank_statement")
+    process(client, FakeLlm(statement_page1_reply(), LlmError("synthetic limit")), pages_per_call=1)
+    job = client.get(f"/api/v1/documents/{document_id}").json()["latest_job"]
+    assert "1 part(s) already read are kept" in job["error_message"]
+    assert client.post(f"/api/v1/documents/{document_id}/reprocess").status_code in (200, 202)
+    llm = FakeLlm(statement_page2_reply())
+    process(client, llm, pages_per_call=1)
+    assert client.get(f"/api/v1/documents/{document_id}").json()["status"] == "processed"
+    assert len(llm.requests) == 1
+    assert not (client.app.state.settings.data_dir / "ai_replies" / str(document_id)).exists()

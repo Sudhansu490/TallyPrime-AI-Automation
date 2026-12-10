@@ -35,6 +35,7 @@ from tally_automation.documents.storage import DocumentStorage
 from tally_automation.documents.validation import ALLOWED_MEDIA_TYPES
 from tally_automation.extraction.llm import LlmClient
 from tally_automation.extraction.records import save_extraction
+from tally_automation.extraction.reply_store import ReplyStore
 from tally_automation.extraction.service import ExtractionError, PageInput, extract_document
 from tally_automation.extraction.table_amounts import (
     correct_amount_columns, correct_from_layout, fill_skipped_amounts, rows_from_layout,
@@ -166,10 +167,12 @@ class ProcessingWorker:
                 },
             )
             if not finished:
-                self._run_ai_stage(job_id, document_type, outcome.pages)
+                self._run_ai_stage(job_id, document_id, document_type, outcome.pages)
         return job_id
 
-    def _run_ai_stage(self, job_id: int, document_type: DocumentType, pages: list[PageResult]) -> None:
+    def _run_ai_stage(
+        self, job_id: int, document_id: int, document_type: DocumentType, pages: list[PageResult],
+    ) -> None:
         assert self.llm_client is not None
         self._set_stage(job_id, ProcessingStage.AI_EXTRACTION, StageStatus.RUNNING)
         threshold = self.settings.ocr_low_confidence
@@ -182,14 +185,18 @@ class ProcessingWorker:
             )
             for p in pages
         ]
+        # Replies kept from an attempt that failed midway, so those pages are not read (and paid for) again.
+        store = ReplyStore(self.settings.data_dir / "ai_replies" / str(document_id))
         try:
             result = extract_document(
                 inputs, document_type, self.llm_client,
                 pages_per_call=self.settings.llm_pages_per_call,
-                low_confidence=self.settings.llm_low_confidence,
+                low_confidence=self.settings.llm_low_confidence, store=store,
             )
         except ExtractionError as exc:
-            self._fail(job_id, ProcessingStage.AI_EXTRACTION, exc.message)
+            kept = store.count()
+            note = f" {kept} part(s) already read are kept: Reprocess continues from there." if kept else ""
+            self._fail(job_id, ProcessingStage.AI_EXTRACTION, exc.message[:1900] + note)
             return
         except Exception as exc:
             logger.exception("unexpected extraction error", extra={"job_id": job_id})
@@ -244,6 +251,7 @@ class ProcessingWorker:
             except Exception:
                 logger.exception("validation error", extra={"job_id": job_id})
                 job.validation_status = StageStatus.FAILED
+        store.clear()       # saved: a later reprocess reads the document afresh
         logger.info(
             "AI extraction finished",
             extra={

@@ -81,6 +81,7 @@ src/tally_automation/
     schemas.py       field catalogues → strict LLM JSON schema and Pydantic response models
     prompts.py       system/user prompts (PROMPT_VERSION is stored with every run)
     llm.py           provider adapter (Groq): strict JSON output, retries, rate-limit waits
+    reply_store.py   AI replies kept while a document is unfinished, reused on reprocess
     parsing.py       deterministic parsing: amounts, dates, GSTIN (checksum), IFSC, state codes
     service.py       batching, validation, evidence checks, conflict detection
     records.py       persistence, key columns, audited reviewer edits
@@ -230,6 +231,13 @@ switch at once to `LLM_FALLBACK_MODEL` (`openai/gpt-oss-20b`) and stay there unt
 main model is available again; per-minute limits still just wait. A document read by the
 fallback is labelled with that model and gets a validation warning to check every value. If the
 fallback is exhausted too, processing fails at once with a clear message (no pointless waiting).
+
+**Pages already read are kept.** If a document fails midway (a daily limit, an outage, a stopped
+application), each reply that passed validation stays in `data/ai_replies/<document id>/`, and
+**Reprocess** asks the AI only for the remaining pages. A reply is reused only for exactly the same
+request (same page text, prompts and model setting), including one read by the fallback model.
+The replies are deleted once the document's extraction is saved, so reprocessing a *processed*
+document reads it afresh.
 
 **What the LLM does, and what it does not.** It only *transcribes*: every value comes back as the
 string printed on the document, with a verbatim evidence quote, its page and a confidence. It

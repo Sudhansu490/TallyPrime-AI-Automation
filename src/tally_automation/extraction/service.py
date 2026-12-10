@@ -30,6 +30,7 @@ from tally_automation.db.models import DocumentType
 from tally_automation.extraction.llm import LlmClient, LlmError
 from tally_automation.extraction.parsing import Parsed, Status, ValueType, parse_value
 from tally_automation.extraction.prompts import PROMPT_VERSION, system_prompt, user_message
+from tally_automation.extraction.reply_store import ReplyStore
 from tally_automation.extraction.schemas import SCHEMAS, FieldSpec, llm_json_schema, response_model
 
 logger = logging.getLogger(__name__)
@@ -256,12 +257,36 @@ def _batches(pages: list[PageInput], size: int) -> list[list[PageInput]]:
     return [usable[i:i + size] for i in range(0, len(usable), size)]
 
 
-def _call(
+def _request(
     client: LlmClient, document_type: DocumentType, batch: list[PageInput], total_pages: int,
-    model_cls: type[BaseModel], schema: dict[str, Any], record: dict[str, Any],
-) -> BaseModel:
+    schema: dict[str, Any],
+) -> tuple[str, str, str]:
+    """(system prompt, user message, key under which the accepted reply is kept)."""
     system = system_prompt(document_type)
     user = user_message([(p.page_number, p.text) for p in batch], total_pages)
+    return system, user, ReplyStore.key(client.provider, client.model, system, user, schema)
+
+
+def _accept(response: Any, record: dict[str, Any]) -> None:
+    record["raw"].append(response.content)
+    if response.model not in record["models"]:
+        record["models"].append(response.model)
+
+
+def _call(
+    client: LlmClient, document_type: DocumentType, batch: list[PageInput], total_pages: int,
+    model_cls: type[BaseModel], schema: dict[str, Any], record: dict[str, Any], store: ReplyStore | None = None,
+) -> BaseModel:
+    system, user, key = _request(client, document_type, batch, total_pages, schema)
+    kept = store.get(key) if store else None
+    if kept is not None:
+        try:
+            reply = model_cls.model_validate_json(kept.content)
+        except ValidationError:
+            logger.warning("a kept AI reply no longer matches the schema; asking again")
+        else:
+            _accept(kept, record)
+            return reply
     # Statement pages with lines that hold a date and an amount: an empty
     # transaction list for them is a model slip, retried once.
     expected_rows = (
@@ -293,9 +318,7 @@ def _call(
         record["calls"] += 1
         record["prompt_tokens"] += response.prompt_tokens
         record["completion_tokens"] += response.completion_tokens
-        record["raw"].append(response.content)
-        if response.model not in record["models"]:
-            record["models"].append(response.model)
+        _accept(response, record)
         if response.finish_reason == "length":
             raise OutputCutOff(
                 "The LLM output was cut off at the token limit, so rows could be missing. "
@@ -318,6 +341,9 @@ def _call(
                 "Check whether they are transaction rows and, if so, return each of them."
             )
             continue
+        # An empty list for dated amounts is not kept: reprocessing should ask again.
+        if store and not (expected_rows and not getattr(reply, "transactions", None)):
+            store.put(key, response)
         return reply
     # Retried once already: a long, strict reply (a dense statement page holds ~50 rows) is what goes wrong,
     # so the caller sends less text per request (one page, then halves) before giving up.
@@ -357,13 +383,32 @@ def _halves(page: PageInput) -> tuple[PageInput, PageInput] | None:
     return replace(page, text=first), replace(page, text=second)
 
 
+def _read_in_halves(
+    client: LlmClient, document_type: DocumentType, page: PageInput, total_pages: int,
+    schema: dict[str, Any], store: ReplyStore | None, depth: int = 0,
+) -> bool:
+    """Whether an earlier attempt already got this page only in halves: then the whole page is not tried again."""
+    if store is None or depth >= MAX_PAGE_SPLITS:
+        return False
+    if store.has(_request(client, document_type, [page], total_pages, schema)[2]):
+        return False
+    return any(
+        store.has(_request(client, document_type, [half], total_pages, schema)[2])
+        or _read_in_halves(client, document_type, half, total_pages, schema, store, depth + 1)
+        for half in _halves(page) or ()
+    )
+
+
 def _call_in_pieces(
     client: LlmClient, document_type: DocumentType, page: PageInput, total_pages: int,
     model_cls: type[BaseModel], schema: dict[str, Any], record: dict[str, Any], depth: int = 0,
+    store: ReplyStore | None = None,
 ) -> list[tuple[PageInput, BaseModel]]:
     """One page in one request; only if the provider refuses it as too large, in halves (recursively)."""
     try:
-        return [(page, _call(client, document_type, [page], total_pages, model_cls, schema, record))]
+        if _read_in_halves(client, document_type, page, total_pages, schema, store, depth):
+            raise RequestTooLarge("An earlier attempt had to read this page in halves.")
+        return [(page, _call(client, document_type, [page], total_pages, model_cls, schema, record, store))]
     except (RequestTooLarge, OutputCutOff) as exc:
         halves = _halves(page) if depth < MAX_PAGE_SPLITS else None
         if halves is None:
@@ -378,7 +423,7 @@ def _call_in_pieces(
         logger.warning("LLM request too large; sending the page in two halves",
                        extra={"page": page.page_number, "split": depth + 1})
         parts = [part for half in halves for part in _call_in_pieces(
-            client, document_type, half, total_pages, model_cls, schema, record, depth + 1)]
+            client, document_type, half, total_pages, model_cls, schema, record, depth + 1, store)]
         if depth == 0:
             failed = [e for n, e in record.get("failed_parts", []) if n == page.page_number]
             record["failed_parts"] = [(n, e) for n, e in record.get("failed_parts", []) if n != page.page_number]
@@ -404,7 +449,7 @@ def _page_too_large(page: PageInput) -> ExtractionError:
 
 def extract_document(
     pages: list[PageInput], document_type: DocumentType, client: LlmClient,
-    *, pages_per_call: int, low_confidence: float,
+    *, pages_per_call: int, low_confidence: float, store: ReplyStore | None = None,
 ) -> ExtractionResult:
     schema_def = SCHEMAS[document_type]
     model_cls = response_model(document_type)
@@ -419,9 +464,17 @@ def extract_document(
     replies = []
     sent: list[list[PageInput]] = []
     for batch in batches:
-        if len(batch) > 1:
+        # A batch that an earlier attempt read page by page is not tried as a whole again.
+        by_page = store is not None and not store.has(
+            _request(client, document_type, batch, len(pages), json_schema)[2]
+        ) and any(
+            store.has(_request(client, document_type, [p], len(pages), json_schema)[2])
+            or _read_in_halves(client, document_type, p, len(pages), json_schema, store)
+            for p in batch
+        )
+        if len(batch) > 1 and not by_page:
             try:
-                replies.append(_call(client, document_type, batch, len(pages), model_cls, json_schema, record))
+                replies.append(_call(client, document_type, batch, len(pages), model_cls, json_schema, record, store))
                 sent.append(batch)
                 continue
             except (RequestTooLarge, OutputCutOff):
@@ -429,7 +482,8 @@ def extract_document(
                 # too small for this much text: send these pages one at a time, and a page still refused in halves.
                 logger.warning("LLM request too large; sending its pages one at a time", extra={"pages": len(batch)})
         for page in batch:
-            for piece, reply in _call_in_pieces(client, document_type, page, len(pages), model_cls, json_schema, record):
+            for piece, reply in _call_in_pieces(
+                    client, document_type, page, len(pages), model_cls, json_schema, record, store=store):
                 replies.append(reply)
                 sent.append([piece])
     batches = sent

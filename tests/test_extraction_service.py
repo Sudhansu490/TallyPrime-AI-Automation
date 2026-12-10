@@ -12,6 +12,7 @@ from tally_automation.db.models import DocumentType
 from tally_automation.extraction.llm import LlmError
 from tally_automation.extraction.parsing import Status
 from tally_automation.extraction.prompts import PROMPT_VERSION
+from tally_automation.extraction.reply_store import ReplyStore
 from tally_automation.extraction.schemas import llm_json_schema
 from tally_automation.extraction.service import ExtractionError, PageInput, extract_document
 
@@ -332,3 +333,51 @@ def test_a_part_that_still_fails_is_skipped_and_the_rest_of_the_page_is_kept() -
     llm = FakeLlm(cut, json.dumps(empty), *[cut] * 30)
     result = run(statement_pages()[:1], STATEMENT, llm, pages_per_call=2)
     assert any("Part of page 1 could not be read" in issue for issue in result.document_check_issues)
+
+
+def run_kept(pages, llm, store, pages_per_call=1):
+    return extract_document(pages, STATEMENT, llm, pages_per_call=pages_per_call, low_confidence=0.8, store=store)
+
+
+def test_pages_read_before_a_failure_are_not_asked_again(tmp_path) -> None:
+    store = ReplyStore(tmp_path / "kept")
+    limit = LlmError("Groq daily limit reached", kind="transient")
+    with pytest.raises(ExtractionError, match="daily limit"):
+        run_kept(statement_pages(), FakeLlm(statement_page1_reply(), limit), store)
+    assert store.count() == 1
+    llm = FakeLlm(statement_page2_reply())
+    result = run_kept(statement_pages(), llm, store)
+    assert len(llm.requests) == 1 and "=== Page 2 ===" in llm.requests[0]["user"]
+    assert result.calls == 1 and len(result.rows) == 2 and len(result.raw_responses) == 2
+    store.clear()
+    assert store.count() == 0
+
+
+def test_a_page_read_in_halves_is_not_tried_whole_again(tmp_path) -> None:
+    store = ReplyStore(tmp_path / "kept")
+    cut = LlmError("Groq cut the reply off at the answer allowance", kind="cut_off")
+    limit = LlmError("Groq daily limit reached", kind="transient")
+    empty = json.loads(statement_page1_reply())
+    empty["transactions"] = []
+    pages = statement_pages()
+    with pytest.raises(ExtractionError, match="daily limit"):
+        run_kept(pages, FakeLlm(cut, json.dumps(empty), statement_page1_reply(), limit), store, pages_per_call=2)
+    llm = FakeLlm(statement_page2_reply())
+    result = run_kept(pages, llm, store, pages_per_call=2)      # neither the batch nor page 1 whole
+    assert len(llm.requests) == 1 and "=== Page 1 ===" not in llm.requests[0]["user"]
+    assert len(result.rows) == 2
+
+
+def test_a_rejected_or_empty_reply_is_not_kept(tmp_path) -> None:
+    store = ReplyStore(tmp_path / "kept")
+    run_kept(statement_pages()[:1], FakeLlm(empty_statement_reply(), empty_statement_reply()), store)
+    with pytest.raises(ExtractionError):
+        run_kept(statement_pages()[1:], FakeLlm(*["{not json"] * 40), store)
+    assert store.count() == 0
+
+
+def test_an_unreadable_kept_reply_is_asked_again(tmp_path) -> None:
+    store = ReplyStore(tmp_path / "kept")
+    run_kept(statement_pages()[:1], FakeLlm(statement_page1_reply()), store)
+    next(store.directory.glob("*.json")).write_text("broken", encoding="utf-8")
+    assert run_kept(statement_pages()[:1], FakeLlm(statement_page1_reply()), store).calls == 1
