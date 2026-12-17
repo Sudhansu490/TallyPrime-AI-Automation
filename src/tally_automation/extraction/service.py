@@ -522,8 +522,13 @@ def extract_document(
                                  document=document, low_confidence=low_confidence)
             result.messages.append("Not printed on the statement with its label (the AI offered another number, "
                                    "which was not used). Enter it if the statement shows it.")
+        compared = present[1:]
+        if spec.name in _STATEMENT_BALANCES:
+            # Only balances printed with their label can disagree; another page's running balance (offered
+            # where no label is printed) is not a second reading of the opening/closing balance.
+            compared = [c for c in compared if _BALANCE_LABEL.search(c.evidence or "")]
         others = {
-            c.value.strip() for c in present[1:]
+            c.value.strip() for c in compared
             if parse_value(c.value, spec.value_type).value != result.value
         }
         if others:

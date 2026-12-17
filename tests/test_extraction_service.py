@@ -310,6 +310,18 @@ def test_a_closing_balance_taken_from_a_transaction_row_is_not_used() -> None:
     assert closing.raw is None and "Not printed on the statement" in " ".join(closing.messages)
 
 
+def test_running_balances_offered_on_several_pages_are_not_a_conflict() -> None:
+    # No closing balance label anywhere: each page's last running balance offered instead is not a reading of it.
+    page1, page2 = json.loads(statement_page1_reply()), json.loads(statement_page2_reply())
+    page1["statement"]["closing_balance"] = {"value": "5,000.00 Cr", "evidence": page1["transactions"][0]["row_text"],
+                                             "page": 1, "confidence": 0.9}
+    page2["statement"]["closing_balance"] = {"value": "7,500.00 Cr", "evidence": page2["transactions"][0]["row_text"],
+                                             "page": 2, "confidence": 0.9}
+    result = run(statement_pages(), STATEMENT, FakeLlm(json.dumps(page1), json.dumps(page2)), pages_per_call=1)
+    closing = result.header["closing_balance"]
+    assert closing.raw is None and "conflict" not in closing.flags and not closing.alternatives
+
+
 def test_a_wrapped_narration_is_found_even_when_its_first_words_repeat() -> None:
     from tally_automation.extraction.service import _DocumentText
     text = "\n".join([
