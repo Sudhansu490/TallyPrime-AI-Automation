@@ -153,3 +153,8 @@ export function formatBytes(bytes) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+/** "266 of 332 rows are already in earlier statements · 66 new", for a statement overlapping earlier uploads. */
+export function repeatedRowsText(r) {
+  return `${r.repeated} of ${r.total} rows are already in earlier statements · ${r.new} new`;
+}

@@ -5,7 +5,7 @@
 
 import { api } from "../api.js";
 import {
-  DOCUMENT_TYPE_LABELS, el, formatBytes, formatDateTime, showError, showMessage, statusBadge, clear,
+  DOCUMENT_TYPE_LABELS, el, formatBytes, formatDateTime, repeatedRowsText, showError, showMessage, statusBadge, clear,
 } from "../ui.js";
 
 const PAGE_SIZE = 50;
@@ -44,7 +44,8 @@ function validationCell(doc) {
   })]);
   if (v.open_duplicates) {
     cell.append(el("div", {}, [el("a", {
-      className: "small", text: `${v.open_duplicates} possible duplicate(s)`, attrs: { href: "/duplicates" },
+      className: "small", attrs: { href: "/duplicates" },
+      text: v.repeated_rows ? repeatedRowsText(v.repeated_rows) : `${v.open_duplicates} possible duplicate(s)`,
     })]));
   }
   return cell;

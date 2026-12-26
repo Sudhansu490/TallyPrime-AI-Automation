@@ -17,7 +17,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, selectinload
 
@@ -229,6 +229,41 @@ def detect_duplicates(session: Session, run: ExtractionRun) -> list[Found]:
             for name, value in values.items():
                 setattr(match, name, value)
     return found
+
+
+@dataclass(frozen=True)
+class RepeatedRows:
+    """How much of a bank statement is already in earlier uploads. The rest of its rows are new."""
+
+    repeated: int
+    total: int
+
+
+def repeated_rows(session: Session, runs: dict[int, int]) -> dict[int, RepeatedRows]:
+    """For statements (document id -> current run id) that repeat rows of earlier uploads.
+
+    Counts transactions, not matches: one row can match several earlier statements. Matches a person
+    decided are not duplicates are left out. Display only; eligibility and exclusion do not use it.
+    """
+    repeated = dict(session.execute(
+        select(DuplicateMatch.document_id, func.count(DuplicateMatch.entity_id.distinct()))
+        # Only rows of the current extraction: decisions on rows of an earlier one are kept as history.
+        .join(BankTransaction, BankTransaction.id == DuplicateMatch.entity_id)
+        .join(BankStatement, BankStatement.id == BankTransaction.bank_statement_id)
+        .where(DuplicateMatch.kind == DuplicateKind.BANK_TRANSACTION,
+               DuplicateMatch.status != MatchStatus.NOT_DUPLICATE,
+               BankStatement.extraction_run_id.in_(runs.values()))
+        .group_by(DuplicateMatch.document_id)
+    ).all())
+    if not repeated:
+        return {}
+    totals = dict(session.execute(
+        select(BankStatement.document_id, func.count(BankTransaction.id))
+        .join(BankTransaction, BankTransaction.bank_statement_id == BankStatement.id)
+        .where(BankStatement.extraction_run_id.in_([runs[d] for d in repeated]))
+        .group_by(BankStatement.document_id)
+    ).all())
+    return {d: RepeatedRows(n, totals[d]) for d, n in repeated.items() if d in totals}
 
 
 # ---- Eligibility ---------------------------------------------------------------------------------

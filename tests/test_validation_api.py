@@ -34,7 +34,8 @@ def test_clean_invoice_passes_and_is_eligible(client: TestClient) -> None:
     grand_total = next(c for c in body["checks"] if c["code"] == "grand_total")
     assert grand_total["passed"] and grand_total["calculated"] == "1180.00"
     listed = client.get("/api/v1/documents").json()["items"][0]
-    assert listed["validation"] == {"outcome": "passed", "error_count": 0, "warning_count": 0, "open_duplicates": 0}
+    assert listed["validation"] == {"outcome": "passed", "error_count": 0, "warning_count": 0, "open_duplicates": 0,
+                                    "repeated_rows": None}
     assert client.get("/api/v1/documents/stats").json()["ready_for_vouchers"] == 1
 
 
@@ -220,3 +221,39 @@ def test_bulk_eligibility_matches_the_per_document_rules(client: TestClient) -> 
     client.post(f"/api/v1/duplicates/{match['id']}/review", json={"decision": "not_duplicate"})
     assert check() == {first, second}
     assert client.get("/api/v1/documents/stats").json()["ready_for_vouchers"] == 2
+
+
+def test_a_partly_repeated_statement_says_how_many_rows_are_new(client: TestClient) -> None:
+    first = upload(client, text_pdf(STATEMENT_PAGE_1, STATEMENT_PAGE_2), "bank_statement")
+    process(client, FakeLlm(statement_page1_reply(), statement_page2_reply()), pages_per_call=1)
+    # A later, longer statement: the 05/04 transaction again, and one that no earlier statement has.
+    old = "05/04/2026 SYNTHETIC SALARY CREDIT 2,500.00 7,500.00 Cr"
+    new = "06/04/2026 SYNTHETIC NEW CREDIT 1,000.00 8,500.00 Cr"
+    page = f"SYNTHETIC BANK - TEST STATEMENT - NOT REAL\nAccount No: 123456789012\n{old}\n{new}"
+    second = upload(client, text_pdf(page), "bank_statement")
+    process(client, FakeLlm(reply(DocumentType.BANK_STATEMENT, {
+        "account_number": field("123456789012", "Account No: 123456789012"),
+    }, [{"row_text": old, "txn_date": "05/04/2026", "description": "SYNTHETIC SALARY CREDIT",
+         "credit": "2,500.00", "balance": "7,500.00 Cr"},
+        {"row_text": new, "txn_date": "06/04/2026", "description": "SYNTHETIC NEW CREDIT",
+         "credit": "1,000.00", "balance": "8,500.00 Cr"}])))
+
+    expected = {"repeated": 1, "new": 1, "total": 2}
+    duplicates = client.get("/api/v1/duplicates").json()
+    assert len(duplicates["matches"]) == 1 and duplicates["repeated_rows"] == {str(second): expected}
+    assert validation(client, second)["repeated_rows"] == expected
+    assert validation(client, first)["repeated_rows"] is None            # it repeats nothing: it came first
+    listed = {d["id"]: d["validation"]["repeated_rows"] for d in client.get("/api/v1/documents").json()["items"]}
+    assert listed == {first: None, second: expected}
+
+    # Confirming the repeat leaves only that row out; the new one stays, and the count still reads the same.
+    match_id = duplicates["matches"][0]["id"]
+    client.post(f"/api/v1/duplicates/{match_id}/review", json={"decision": "duplicate"})
+    body = validation(client, second)
+    assert len(body["eligibility"]["excluded_transaction_ids"]) == 1 and body["repeated_rows"] == expected
+    # A row the reviewer says is genuine no longer counts as repeated.
+    # (undone in bulk, as the page's "Reopen all" does)
+    undone = client.post("/api/v1/duplicates/review", json={"match_ids": [match_id], "decision": "reopened"})
+    assert undone.status_code == 200 and undone.json()[0]["status"] == "open"
+    client.post(f"/api/v1/duplicates/{match_id}/review", json={"decision": "not_duplicate"})
+    assert validation(client, second)["repeated_rows"] is None

@@ -5,7 +5,7 @@
 
 import { api } from "../api.js";
 import {
-  DOCUMENT_TYPE_LABELS, clear, el, formatDate, formatDateTime, formatINR, showError, showMessage,
+  DOCUMENT_TYPE_LABELS, clear, el, formatDate, formatDateTime, formatINR, repeatedRowsText, showError, showMessage,
 } from "../ui.js";
 
 const $ = (id) => document.getElementById(id);
@@ -71,7 +71,9 @@ function decisionButtons(matches) {
     out.push(button(many ? `None are duplicates` : "Not a duplicate", false,
       () => ask(open, "not_duplicate")));
   }
-  if (decided.length && !many) out.push(button("Reopen", false, () => ask(decided, "reopened")));
+  if (decided.length) {
+    out.push(button(many ? `Reopen all ${decided.length}` : "Reopen", false, () => ask(decided, "reopened")));
+  }
   return el("div", { className: "actions" }, out);
 }
 
@@ -108,7 +110,20 @@ function matchBlock(match, single) {
   return block;
 }
 
-function renderMatches(matches) {
+// When the newest decision in a group was made; null while any match is still open.
+function decidedAt(group) {
+  if (group.some((m) => m.status === "open")) return null;
+  return Math.max(...group.map((m) => Date.parse(m.resolved_at) || 0));
+}
+
+// Groups still to review first (in the order received), then the latest decision
+// first, so a wrong click is at the top and easy to reopen.
+function latestFirst(groups) {
+  const rank = (group) => decidedAt(group) ?? Number.MAX_SAFE_INTEGER;
+  return [...groups].sort((a, b) => rank(b) - rank(a));
+}
+
+function renderMatches(matches, repeatedRows) {
   const container = $("matches");
   clear(container);
   if (!matches.length) {
@@ -122,8 +137,9 @@ function renderMatches(matches) {
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(m);
   }
-  for (const group of groups.values()) {
+  for (const group of latestFirst(groups.values())) {
     const first = group[0];
+    const decided = decidedAt(group);
     const card = el("article", { className: "match-group" }, [
       el("h3", {}, [
         badge(KIND_LABELS[first.kind], "info"),
@@ -138,8 +154,25 @@ function renderMatches(matches) {
         document.createTextNode(` · ${DOCUMENT_TYPE_LABELS[first.document.document_type]} · ${group.length} match${group.length === 1 ? "" : "es"}`),
       ]),
     ]);
+    const repeated = repeatedRows?.[first.document.id];
+    if (repeated) {
+      card.append(el("p", { className: "small", text: `#${first.document.id}: ${repeatedRowsText(repeated)}. ` +
+        "Only the repeated rows are listed here; the new ones are not duplicates and stay in the statement." }));
+    }
+    if (group.length > 1 && decided !== null) {
+      const latest = group.find((m) => (Date.parse(m.resolved_at) || 0) === decided);
+      const n = (status) => group.filter((m) => m.status === status).length;
+      const parts = ["duplicate", "not_duplicate"].filter(n).map((status) => `${n(status)} ${DECISION_TEXT[status].toLowerCase()}`);
+      card.append(el("p", { className: "small", text: `Decided ${formatDateTime(latest.resolved_at)} · ${parts.join(" · ")}` }));
+    }
     if (group.length > 1) card.append(decisionButtons(group));
-    for (const m of group) card.append(matchBlock(m, group.length === 1));
+    const blocks = group.map((m) => matchBlock(m, group.length === 1));
+    // A decided group is folded, so a long one does not hide the groups below it.
+    if (group.length > 1 && decided !== null) {
+      card.append(el("details", {}, [el("summary", { text: `Show the ${group.length} matches` }), ...blocks]));
+    } else {
+      card.append(...blocks);
+    }
     if (group.length === 1) card.append(decisionButtons(group));
     container.append(card);
   }
@@ -214,7 +247,7 @@ async function load() {
     $("count-not-duplicate").textContent = data.counts.not_duplicate;
     $("count-exact").textContent = data.counts.exact_files;
     $("counts").hidden = false;
-    renderMatches(data.matches);
+    renderMatches(data.matches, data.repeated_rows);
     renderExact(data.exact_files);
     clear($("page-message"));
   } catch (error) {

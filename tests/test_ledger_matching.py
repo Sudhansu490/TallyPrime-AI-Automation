@@ -7,7 +7,8 @@ from datetime import date
 from tally_automation.db.models import TallyGroup, TallyLedger
 from tally_automation.vouchers.compat import Masters
 from tally_automation.vouchers.matching import (
-    category, counter_ledgers, name_tokens, new_party_name, party_in_narration, party_segments, statement_bank,
+    category, cheque_payee, counter_ledgers, name_tokens, new_party_name, party_in_narration, party_key, party_segments,
+    statement_bank,
 )
 
 
@@ -198,3 +199,37 @@ def test_a_party_is_the_same_however_the_bank_writes_it() -> None:
                                    "NEFT-SYNB630000000001-Quillstone Trading")}
     assert keys == {"quillstone trading"}
     assert party_key("CASH HAND CHARGE3 - 04-11-2026") is None and party_key("RTGS-SYNBR000000001-P D") is None
+
+
+def test_a_ledger_name_is_split_into_words_once_not_for_every_transaction(monkeypatch) -> None:
+    # A month's statement against 2,000 ledgers took longer than the Generate page waits.
+    from tally_automation.vouchers import matching
+    seen: list[str] = []
+    split = matching.name_tokens
+    monkeypatch.setattr(matching, "name_tokens", lambda text: seen.append(text) or split(text))
+    matching._name_words.cache_clear()
+    m = masters()
+    for n in range(20):
+        found = counter_ledgers(m, f"NEFT-SYNB{n:09d}-Zeta Electric Hardware Mart", True, set())
+        assert names(found)[0] == "Zeta Electric & Hardware Mart"
+    assert seen.count("Zeta Electric & Hardware Mart") == 1
+
+
+def test_hdfc_cheque_narrations_name_their_payee() -> None:
+    # CHQ means cheque: the payee follows the clearing details, whichever way it was cleared.
+    for narration in ("CHQ PAID-CTS S1-MUMB-ZETA TRADERS", "CHQ PAID-MICR CTS-NO-ZETA TRADERS",
+                      "CHQ PAID-INWARD TRAN-ZETA TRADERS", "CHQ PAID-TRANSFER IN-ZETA TRADERS"):
+        assert cheque_payee(narration) == "ZETA TRADERS", narration
+        assert party_key(narration) == party_key("NEFT-SYNB1-ZETA TRADERS")      # the same party as in a transfer
+        assert new_party_name(narration) == "ZETA TRADERS"
+        assert names(counter_ledgers(masters(), narration, True, set()))[0] == "Zeta Traders"
+    # The clearing details never match a ledger: "TRAN" is not the start of "Transport".
+    m = masters()
+    transport = _ledger("Quill Transport", "Sundry Creditors")
+    m.ledgers[transport.guid] = transport
+    assert names(counter_ledgers(m, "CHQ PAID-INWARD TRAN-QUILL STATIONERS", True, set())) == []
+    # A cheque to self is cash, and names no party.
+    for narration in ("SELF - CHQ PAID - SYNTHETIC BRANCH", "CHQ PAID-CTS S1-MUMB-SELF"):
+        assert cheque_payee(narration) is None and party_key(narration) is None
+        assert category(narration) == "cash"
+    assert party_segments("BY INST 123456 - MICR CLG (CTS)") == []

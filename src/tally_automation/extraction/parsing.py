@@ -236,6 +236,11 @@ def parse_ifsc(raw: str) -> Parsed:
 
 
 def parse_account_number(raw: str) -> Parsed:
+    # Some banks print the account type after the number on the same line ("50200012345678 OTHER",
+    # "... SAVINGS"): the number is the digits, the words are not part of it.
+    typed = re.fullmatch(r"\s*(\d{6,20})\s+[A-Za-z][A-Za-z .()/-]*", raw)
+    if typed:
+        raw = typed.group(1)
     text = re.sub(r"[\s\-]", "", raw).upper()
     # Masked by the bank: at the start ("XXXXXXXXXX0074") or in the middle ("261XXXXXXXXX176").
     if (re.fullmatch(r"[X*]+\d{3,}", text) or (re.fullmatch(r"\d*[X*]+\d+", text)

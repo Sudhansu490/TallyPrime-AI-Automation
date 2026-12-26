@@ -450,6 +450,92 @@ def _layout_rows(layouts: dict[int, tuple[list[str], dict[str, int]]]) -> list[t
     return out
 
 
+# ---- Statements printing all three amounts on every transaction (SYNTHETIC example: HDFC-style) ------------
+# Every transaction line ends with its withdrawal, deposit and closing balance, "0.00" in the column it does
+# not use, in the order the table heading names them. Some pages put out the same table column by column:
+# one line holding all dates, then all narrations, ... then all withdrawals, deposits and balances, the
+# blocks separated by " | " and holding one entry per transaction.
+
+_ZERO = Decimal("0.00")
+
+
+def _three_column_order(pages: list[PageInput]) -> tuple[str, str, str] | None:
+    """("debit", "credit", "balance") in the order the first heading naming all three prints them."""
+    for page in sorted(pages, key=lambda p: p.page_number):
+        for line in page.text.splitlines():
+            if _DATED_LINE.match(line):
+                continue
+            found = {name: m.start() for name, word in (("debit", _DEBIT_WORD), ("credit", _CREDIT_WORD),
+                                                         ("balance", _BALANCE_WORD))
+                     if (m := word.search(line))}
+            if len(found) == 3 and len(set(found.values())) == 3:
+                return tuple(sorted(found, key=found.get))  # type: ignore[return-value]
+    return None
+
+
+def _all_dates(block: str) -> list[str] | None:
+    tokens = block.split()
+    return tokens if tokens and all(_DATE_TOKEN.fullmatch(t) for t in tokens) else None
+
+
+def _all_amounts(block: str) -> list[str] | None:
+    tokens = block.split()
+    return tokens if tokens and all(_COLUMN_AMOUNT.fullmatch(t) for t in tokens) else None
+
+
+def _one_side(order: tuple[str, str, str], amounts: list[str]) -> dict[str, str] | None:
+    """The transaction's amount on its side, and its balance; None unless exactly one of debit/credit is used."""
+    named = dict(zip(order, amounts))
+    used = [side for side in ("debit", "credit") if (_number(named[side]) or _ZERO) != _ZERO]
+    if len(used) != 1:
+        return None
+    return {used[0]: named[used[0]], "balance": named["balance"]}
+
+
+def _three_amount_rows(pages: list[PageInput]) -> list[tuple[int, str, dict[str, str | None]]] | None:
+    """Every transaction of a statement printing all three amounts on each one: (page, evidence line, raw
+    values), in printed order. None when the statement is not laid out so, or any transaction is unclear."""
+    order = _three_column_order(pages)
+    if order is None:
+        return None
+    out: list[tuple[int, str, dict[str, str | None]]] = []
+    for page in sorted(pages, key=lambda p: p.page_number):
+        lines = page.text.splitlines()
+        for index, line in enumerate(lines):
+            if not _DATED_LINE.match(line) or _NOT_A_TRANSACTION.search(line):
+                continue
+            blocks = [b.strip() for b in line.split(_SEPARATOR)]
+            dates = _all_dates(blocks[0]) if len(blocks) > 1 else None
+            if dates and len(dates) > 1:
+                # One line per column: the dates, ..., then the three amount columns, one entry each.
+                count = len(dates)
+                amount_blocks = [a for a in (_all_amounts(b) for b in blocks[1:]) if a is not None]
+                value_dates = next((d for d in (_all_dates(b) for b in blocks[1:]) if d and len(d) == count), None)
+                if len(amount_blocks) != 3 or any(len(a) != count for a in amount_blocks):
+                    return None
+                for i in range(count):
+                    values = _one_side(order, [a[i] for a in amount_blocks])
+                    if values is None:
+                        return None
+                    out.append((page.page_number, line.strip(), {
+                        "txn_date": dates[i], "value_date": value_dates[i] if value_dates else None,
+                        "description": None, **values}))
+                continue
+            amounts = [m.group().strip() for m in _COLUMN_AMOUNT.finditer(line)]
+            if not amounts:
+                continue                            # a dated line that is not a transaction (a page header)
+            if len(amounts) != 3:
+                return None
+            values = _one_side(order, amounts)
+            if values is None:
+                return None
+            line_dates = _DATE_TOKEN.findall(line)
+            out.append((page.page_number, line.strip(), {
+                "txn_date": line_dates[0], "value_date": line_dates[1] if len(line_dates) > 1 else None,
+                "description": _narration(lines, index), **values}))
+    return out or None
+
+
 def _chain_holds(amounts: list[tuple[Decimal, Decimal, Decimal]]) -> bool:
     """Each balance = previous balance - debit + credit, in printed order or (newest first) reversed."""
     def holds(seq):
@@ -465,14 +551,15 @@ def rows_from_layout(result: ExtractionResult, pages: list[PageInput], *, low_co
     if result.document_type is not DocumentType.BANK_STATEMENT:
         return 0
     layouts = _page_layouts(pages)
-    found = _layout_rows(layouts) if layouts else None
+    laid_out = _layout_rows(layouts) if layouts else None
+    found = ([(p, layouts[p][0][i].strip(), v) for p, i, v in laid_out] if laid_out
+             else _three_amount_rows(pages))
     if not found:
         return 0
     document = _DocumentText(pages)
     built: list[RowResult] = []
     chain: list[tuple[Decimal, Decimal, Decimal]] = []
-    for page_number, index, values in found:
-        line = layouts[page_number][0][index].strip()
+    for page_number, line, values in found:
         fields = {spec.name: build_field(spec, values.get(spec.name), evidence=line, page=page_number, confidence=None,
                                          document=document, low_confidence=low_confidence, evidence_is_row=True)
                   for spec in TRANSACTION_FIELDS}

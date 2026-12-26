@@ -90,6 +90,14 @@ def test_dr_or_cr_written_straight_after_a_balance() -> None:
     assert parse_value("1,000.00 Dr.", ValueType.BALANCE).value == "-1000.00"
 
 
+def test_an_account_type_printed_after_the_number_is_not_part_of_it() -> None:
+    from tally_automation.extraction.parsing import Status, ValueType, parse_value
+    for printed in ("12345678901234 OTHER", "12345678901234 SAVINGS"):
+        parsed = parse_value(printed, ValueType.ACCOUNT_NUMBER)
+        assert (parsed.value, parsed.status) == ("12345678901234", Status.VALID)
+    assert parse_value("1234 OTHER", ValueType.ACCOUNT_NUMBER).status is Status.INVALID   # still too short
+
+
 def test_account_numbers_masked_in_the_middle() -> None:
     from tally_automation.extraction.parsing import Status, ValueType, account_matches, parse_value
     for shown in ("261XXXXXXXXX176", "XXXXXXXXXX0074"):

@@ -4,7 +4,7 @@
 
 import { api } from "../api.js";
 import {
-  DOCUMENT_TYPE_LABELS, clear, el, formatDate, formatDateTime, formatINR, showError, showMessage,
+  DOCUMENT_TYPE_LABELS, clear, el, formatDate, formatDateTime, formatINR, repeatedRowsText, showError, showMessage,
 } from "../ui.js";
 
 const $ = (id) => document.getElementById(id);
@@ -222,7 +222,8 @@ function renderValidation(v) {
   if (v.duplicates.length) {
     dups.append(el("p", {}, [
       el("span", { className: `badge badge-${open.length ? "warning" : "neutral"}`, text: `${v.duplicates.length} possible duplicate(s)` }),
-      el("span", { text: open.length ? ` ${open.length} not reviewed yet. ` : " All reviewed. " }),
+      el("span", { text: (v.repeated_rows ? ` ${repeatedRowsText(v.repeated_rows)}.` : "") +
+        (open.length ? ` ${open.length} not reviewed yet. ` : " All reviewed. ") }),
       el("a", { text: "Open duplicate management", attrs: { href: "/duplicates" } }),
     ]));
   }

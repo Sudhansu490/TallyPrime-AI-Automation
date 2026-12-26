@@ -213,3 +213,48 @@ def test_rows_are_not_replaced_when_the_running_balance_does_not_prove_them() ->
     broken = COLUMNS_TEXT.replace("11,495.00Cr", "99,999.00Cr")
     result, pages = extract([row(COLUMNS_ROWS[0], debit="1,000.00")], text=broken)
     assert rows_from_layout(result, pages, low_confidence=0.8) == 0 and len(result.rows) == 1
+
+
+# ---- Statements printing all three amounts on every transaction (SYNTHETIC, HDFC-style) -------------
+
+THREE_HEADER = "Date | Narration | Chq./Ref.No. | Value Dt | Withdrawal Amt. | Deposit Amt. | Closing Balance"
+# Page 1 put out column by column: all dates, all narrations, ..., all withdrawals, deposits, balances.
+THREE_PAGE_1 = "\n".join(["SYNTHETIC BANK", THREE_HEADER, " | ".join([
+    "01/04/26 02/04/26", "NEFT CR-SYNB0000001-SYNTHETIC CUSTOMER UPI-SYNTHETIC VENDOR-PAYMENT",
+    "0000000000000001 0000000000000002", "01/04/26 02/04/26",
+    "0.00 2,000.00", "5,000.00 0.00", "15,000.00 13,000.00"])])
+# Later pages: one transaction per line, "0.00" in the column it does not use.
+THREE_PAGE_2 = "\n".join([
+    " 03/04/26   NEFT DR-SYNB0000003-SYNTHETIC SUPPLIER      0000000000000003    03/04/26          1,500.00            0.00         11,500.00",
+    "            PRIVATE LIMITED",
+    " 04/04/26   SYNTHETIC INTEREST CREDIT                   0000000000000004    04/04/26              0.00          250.00         11,750.00",
+])
+
+
+def test_a_statement_printing_all_three_amounts_is_read_from_both_layouts() -> None:
+    from tally_automation.extraction.table_amounts import rows_from_layout
+    pages = [PageInput(1, THREE_PAGE_1), PageInput(2, THREE_PAGE_2)]
+    llm = FakeLlm(reply(DocumentType.BANK_STATEMENT, {"account_number": field("123456789012")}, [
+        # The model swapped the first deposit into the withdrawal column and skipped the interest.
+        {"row_text": "01/04/26", "txn_date": "01/04/26", "description": "NEFT CR-SYNB0000001-SYNTHETIC CUSTOMER",
+         "debit": "5,000.00", "balance": "15,000.00"},
+        {"row_text": THREE_PAGE_2.splitlines()[0].strip(), "page": 2, "txn_date": "03/04/26",
+         "description": "NEFT DR-SYNB0000003-SYNTHETIC", "credit": "1,500.00", "balance": "11,500.00"},
+    ]))
+    result = extract_document(pages, DocumentType.BANK_STATEMENT, llm, pages_per_call=3, low_confidence=0.8)
+    assert rows_from_layout(result, pages, low_confidence=0.8) == 4
+    sides = [(r.fields["debit"].value, r.fields["credit"].value, r.fields["balance"].value) for r in result.rows]
+    assert sides == [(None, "5000.00", "15000.00"), ("2000.00", None, "13000.00"),
+                     ("1500.00", None, "11500.00"), (None, "250.00", "11750.00")]
+    assert result.rows[0].fields["description"].value == "NEFT CR-SYNB0000001-SYNTHETIC CUSTOMER"   # the model's
+    assert result.rows[2].fields["description"].value == "NEFT DR-SYNB0000003-SYNTHETIC SUPPLIER PRIVATE LIMITED"
+
+
+def test_three_amount_rows_are_not_used_when_the_running_balance_breaks() -> None:
+    from tally_automation.extraction.table_amounts import rows_from_layout
+    pages = [PageInput(1, THREE_PAGE_1.replace("13,000.00", "99,000.00")), PageInput(2, THREE_PAGE_2)]
+    llm = FakeLlm(reply(DocumentType.BANK_STATEMENT, {"account_number": field("123456789012")}, [
+        {"row_text": THREE_PAGE_2.splitlines()[0].strip(), "page": 2, "txn_date": "03/04/26",
+         "description": "NEFT DR-SYNB0000003-SYNTHETIC", "debit": "1,500.00", "balance": "11,500.00"}]))
+    result = extract_document(pages, DocumentType.BANK_STATEMENT, llm, pages_per_call=3, low_confidence=0.8)
+    assert rows_from_layout(result, pages, low_confidence=0.8) == 0

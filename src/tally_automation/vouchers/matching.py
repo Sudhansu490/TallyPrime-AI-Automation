@@ -26,8 +26,9 @@ from __future__ import annotations
 
 import re
 from difflib import SequenceMatcher
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 from tally_automation.db.models import TallyLedger
 from tally_automation.extraction.parsing import account_matches
@@ -234,8 +235,13 @@ def name_tokens(text: str | None) -> list[str]:
     return out
 
 
-def _name_words(name: str) -> list[str]:
-    return list(dict.fromkeys(w for w in name_tokens(name) if w not in _NOISE))
+# Every transaction is compared with every ledger name, so a name's words are worked out once and kept.
+_NAMES_KEPT = 20_000
+
+
+@lru_cache(maxsize=_NAMES_KEPT)
+def _name_words(name: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(w for w in name_tokens(name) if w not in _NOISE))
 
 
 FULL, CUT, PART = 0, 1, 2
@@ -251,7 +257,7 @@ def _word_in(word: str, said: set[str]) -> str | None:
     return None
 
 
-def _name_match(needed: list[str], said: set[str]) -> tuple[int, int] | None:
+def _name_match(needed: Sequence[str], said: set[str]) -> tuple[int, int] | None:
     """(tier, letters matched) when the narration names this ledger, else None.
 
     FULL: every word of the name is in the narration. CUT: the same, but one word only as a
@@ -259,7 +265,9 @@ def _name_match(needed: list[str], said: set[str]) -> tuple[int, int] | None:
     first word, which is what tells parties apart ("KLM ...", "Zeta ..."), unlike common words
     such as "power" or "corporation".
     """
-    if not needed or sum(len(w) for w in needed) < MIN_NAME_LETTERS:
+    if said.isdisjoint(needed):
+        return None   # every tier needs at least one whole word: the quick answer for nearly all ledgers
+    if sum(len(w) for w in needed) < MIN_NAME_LETTERS:
         return None   # "Ram" or "AB" would match far too many narrations
     if len(needed) == 1:
         return (FULL, len(needed[0])) if len(needed[0]) >= 6 and needed[0] in said else None
@@ -275,21 +283,36 @@ def _name_match(needed: list[str], said: set[str]) -> tuple[int, int] | None:
     return None
 
 
+# HDFC prints a cheque (CHQ) it paid as "CHQ PAID-<how it was cleared>-<PAYEE>": "CHQ PAID-CTS S1-MUMB-<PAYEE>",
+# "CHQ PAID-MICR CTS-NO-<PAYEE>", "CHQ PAID-INWARD TRAN-<PAYEE>", "CHQ PAID-TRANSFER IN-<PAYEE>".
+_CHEQUE_PAID = re.compile(
+    r"^\s*(?:CHQ|CHEQUE)\.?\s*PAID\s*-\s*"
+    r"(?:(?:MICR\s+)?CTS(?:\s+\w+)?\s*-\s*[A-Z]{2,4}|(?:INWARD|TRANSFER)\s+\w+)\s*-\s*(?P<payee>.+)$",
+    re.IGNORECASE)
+
+
+def cheque_payee(description: str | None) -> str | None:
+    """Who a cheque was paid to, without the clearing details; None for a cheque to self (cash)."""
+    match = _CHEQUE_PAID.match(" ".join((description or "").split()))
+    if match is None or re.fullmatch(r"\W*(?:SELF|CASH)\W*", match["payee"], re.IGNORECASE):
+        return None
+    return match["payee"]
+
+
 def _by_name(masters: Masters, description: str, money_out: bool | None) -> list[Candidate]:
-    said = {w for w in name_tokens(description) if w not in _NOISE}
+    # On a cheque only the payee counts: "TRAN" or "MUMB" before it must not match a ledger's name.
+    said = {w for w in name_tokens(cheque_payee(description) or description) if w not in _NOISE}
     if not said:
         return []
     preferred = {"Sundry Creditors"} if money_out else {"Sundry Debtors"} if money_out is False else set()
     found: list[tuple[int, int, int, Candidate]] = []
     for ledger in masters.ledgers.values():
-        if masters.is_duty(ledger) or masters.in_groups(ledger, BANK_ACCOUNT_GROUPS):
-            continue
         best: tuple[int, int] | None = None
         for name in [ledger.name, *(ledger.aliases or [])]:
             match = _name_match(_name_words(name), said)
             if match is not None and (best is None or (match[0], -match[1]) < (best[0], -best[1])):
                 best = match
-        if best is None:
+        if best is None or masters.is_duty(ledger) or masters.in_groups(ledger, BANK_ACCOUNT_GROUPS):
             continue
         tier, letters = best
         rank = 0 if preferred and masters.in_groups(ledger, preferred) else 1
@@ -320,12 +343,15 @@ _REFERENCE_WORD = re.compile(r"^(?:null|return|rtn|ref|utr)$", re.IGNORECASE)
 
 
 def party_segments(description: str | None) -> list[str]:
-    """The parts of a transfer narration that read like a party's name, as printed: no references,
-    IFSC codes or account numbers."""
+    """The parts of a transfer or cheque narration that read like a party's name, as printed: no
+    references, IFSC codes or account numbers."""
     text = description or ""
-    if not _TRANSFER.match(text):
+    payee = cheque_payee(text)
+    if payee is None and not _TRANSFER.match(text):
         return []
-    if "/" in text or ":" in text:
+    if payee is not None:
+        parts = [payee]
+    elif "/" in text or ":" in text:
         parts = re.split(r"[/:]", text)[1:]          # PNB style: "NEFT_OUT:<ref>/<NAME>/<IFSC>/<account>"
     else:
         # Bank of Baroda style: "NEFT-<ref>-<NAME>" or "RTGS-<ref>-<NAME>"; the name itself may hold a dash.
@@ -353,6 +379,7 @@ _COMMON_BUSINESS_WORDS = {
 }
 
 
+@lru_cache(maxsize=_NAMES_KEPT)
 def _compact(text: str) -> str:
     return "".join(w for w in name_tokens(text) if w not in _NOISE and w not in _COMMON_BUSINESS_WORDS)
 

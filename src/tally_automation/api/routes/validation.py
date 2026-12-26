@@ -21,7 +21,8 @@ from tally_automation.db.models import (
 from tally_automation.db.session import transaction
 from tally_automation.extraction.masking import mask_in, statement_secrets
 from tally_automation.validation.service import (
-    ValidationServiceError, current_run_ids, eligibility, latest_validation, review_match, validate_document,
+    RepeatedRows, ValidationServiceError, current_run_ids, eligibility, latest_validation, repeated_rows, review_match,
+    validate_document,
 )
 
 router = APIRouter(tags=["validation"])
@@ -48,6 +49,18 @@ class EligibilityOut(BaseModel):
     excluded_transaction_ids: list[int]
 
 
+class RepeatedRowsOut(BaseModel):
+    """Rows of a later statement that earlier uploads already hold; ``new`` ones are in no earlier upload."""
+    repeated: int
+    new: int
+    total: int
+
+
+def _repeated_out(rows: RepeatedRows | None) -> RepeatedRowsOut | None:
+    return None if rows is None else RepeatedRowsOut(
+        repeated=rows.repeated, new=rows.total - rows.repeated, total=rows.total)
+
+
 class ValidationOut(BaseModel):
     document_id: int
     extraction_run_id: int
@@ -59,6 +72,7 @@ class ValidationOut(BaseModel):
     checks: list[CheckOut]
     eligibility: EligibilityOut
     duplicates: list[MatchSummaryOut]
+    repeated_rows: RepeatedRowsOut | None
 
 
 class DocumentRef(BaseModel):
@@ -117,6 +131,7 @@ class DuplicatesOut(BaseModel):
     matches: list[MatchOut]
     exact_files: list[ExactDuplicateOut]
     counts: DuplicateCounts
+    repeated_rows: dict[int, RepeatedRowsOut]     # later statement's document id -> its repeated and new rows
 
 
 class ReviewIn(BaseModel):
@@ -157,11 +172,13 @@ def _validation_out(session: Session, document_id: int) -> ValidationOut | None:
         ).order_by(DuplicateMatch.id)
     ).all()
     e = eligibility(session, document_id)
+    repeated = repeated_rows(session, {document_id: result.extraction_run_id}).get(document_id)
     return ValidationOut(
         document_id=document_id, extraction_run_id=result.extraction_run_id, rules_version=result.rules_version,
         outcome=result.outcome, error_count=result.error_count, warning_count=result.warning_count,
         validated_at=result.validated_at, checks=[CheckOut(**c) for c in result.checks],
         eligibility=EligibilityOut(**e.__dict__), duplicates=[_summary(m) for m in matches],
+        repeated_rows=_repeated_out(repeated),
     )
 
 
@@ -296,8 +313,10 @@ def list_duplicates(
     exact_count = session.scalar(
         select(func.count()).select_from(Document).where(Document.status == DocumentStatus.DUPLICATE)
     ) or 0
+    repeated = repeated_rows(session, current_run_ids(session, sorted({m.document_id for m in matches})))
     return DuplicatesOut(
         matches=matches,
+        repeated_rows={d: _repeated_out(r) for d, r in repeated.items()},
         exact_files=[
             ExactDuplicateOut(document=_ref(d), duplicate_of=_ref(d.duplicate_of), sha256=d.file.sha256)
             for d in exact if d.duplicate_of is not None
@@ -345,6 +364,7 @@ class DocumentValidationOut(BaseModel):
     error_count: int
     warning_count: int
     open_duplicates: int
+    repeated_rows: RepeatedRowsOut | None
 
 
 def document_validations(session: Session, document_ids: list[int]) -> dict[int, DocumentValidationOut]:
@@ -362,10 +382,12 @@ def document_validations(session: Session, document_ids: list[int]) -> dict[int,
     ):
         for doc in (doc_a, doc_b):
             open_counts[doc] = open_counts.get(doc, 0) + 1
+    repeated = repeated_rows(session, runs)
     return {
         r.document_id: DocumentValidationOut(
             outcome=r.outcome, error_count=r.error_count, warning_count=r.warning_count,
             open_duplicates=open_counts.get(r.document_id, 0),
+            repeated_rows=_repeated_out(repeated.get(r.document_id)),
         )
         for r in results
     }
