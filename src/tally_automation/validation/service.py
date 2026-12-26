@@ -233,28 +233,35 @@ def detect_duplicates(session: Session, run: ExtractionRun) -> list[Found]:
 
 @dataclass(frozen=True)
 class RepeatedRows:
-    """How much of a bank statement is already in earlier uploads. The rest of its rows are new."""
+    """How much of a bank statement is already in earlier uploads.
+
+    ``not_duplicate`` rows resemble an earlier one, but a person decided they are genuine. The rest are new.
+    """
 
     repeated: int
+    not_duplicate: int
     total: int
 
 
 def repeated_rows(session: Session, runs: dict[int, int]) -> dict[int, RepeatedRows]:
     """For statements (document id -> current run id) that repeat rows of earlier uploads.
 
-    Counts transactions, not matches: one row can match several earlier statements. Matches a person
-    decided are not duplicates are left out. Display only; eligibility and exclusion do not use it.
+    Counts transactions, not matches: one row can match several earlier statements, and is repeated unless
+    a person decided that none of them is a duplicate. Display only; eligibility and exclusion do not use it.
     """
-    repeated = dict(session.execute(
-        select(DuplicateMatch.document_id, func.count(DuplicateMatch.entity_id.distinct()))
+    matched: dict[int, set[int]] = defaultdict(set)
+    repeated: dict[int, set[int]] = defaultdict(set)
+    for document_id, entity_id, status in session.execute(
+        select(DuplicateMatch.document_id, DuplicateMatch.entity_id, DuplicateMatch.status)
         # Only rows of the current extraction: decisions on rows of an earlier one are kept as history.
         .join(BankTransaction, BankTransaction.id == DuplicateMatch.entity_id)
         .join(BankStatement, BankStatement.id == BankTransaction.bank_statement_id)
         .where(DuplicateMatch.kind == DuplicateKind.BANK_TRANSACTION,
-               DuplicateMatch.status != MatchStatus.NOT_DUPLICATE,
                BankStatement.extraction_run_id.in_(runs.values()))
-        .group_by(DuplicateMatch.document_id)
-    ).all())
+    ):
+        matched[document_id].add(entity_id)
+        if status is not MatchStatus.NOT_DUPLICATE:
+            repeated[document_id].add(entity_id)
     if not repeated:
         return {}
     totals = dict(session.execute(
@@ -263,7 +270,7 @@ def repeated_rows(session: Session, runs: dict[int, int]) -> dict[int, RepeatedR
         .where(BankStatement.extraction_run_id.in_([runs[d] for d in repeated]))
         .group_by(BankStatement.document_id)
     ).all())
-    return {d: RepeatedRows(n, totals[d]) for d, n in repeated.items() if d in totals}
+    return {d: RepeatedRows(len(rows), len(matched[d] - rows), totals[d]) for d, rows in repeated.items() if d in totals}
 
 
 # ---- Eligibility ---------------------------------------------------------------------------------

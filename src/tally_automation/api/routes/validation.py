@@ -50,15 +50,20 @@ class EligibilityOut(BaseModel):
 
 
 class RepeatedRowsOut(BaseModel):
-    """Rows of a later statement that earlier uploads already hold; ``new`` ones are in no earlier upload."""
+    """Rows of a later statement that earlier uploads already hold; ``new`` ones resemble no earlier row.
+
+    ``not_duplicate`` rows resemble one, but a reviewer decided they are genuine.
+    """
     repeated: int
+    not_duplicate: int
     new: int
     total: int
 
 
 def _repeated_out(rows: RepeatedRows | None) -> RepeatedRowsOut | None:
     return None if rows is None else RepeatedRowsOut(
-        repeated=rows.repeated, new=rows.total - rows.repeated, total=rows.total)
+        repeated=rows.repeated, not_duplicate=rows.not_duplicate,
+        new=rows.total - rows.repeated - rows.not_duplicate, total=rows.total)
 
 
 class ValidationOut(BaseModel):

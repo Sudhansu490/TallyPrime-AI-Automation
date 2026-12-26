@@ -43,7 +43,7 @@ function validationCell(doc) {
     attrs: { title: `${v.error_count} error(s), ${v.warning_count} warning(s)` },
   })]);
   if (v.open_duplicates) {
-    cell.append(el("div", {}, [el("a", {
+    cell.append(el("div", { className: v.repeated_rows ? "repeated-rows" : "" }, [el("a", {
       className: "small", attrs: { href: "/duplicates" },
       text: v.repeated_rows ? repeatedRowsText(v.repeated_rows) : `${v.open_duplicates} possible duplicate(s)`,
     })]));

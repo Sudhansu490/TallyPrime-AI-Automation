@@ -318,6 +318,7 @@ a.btn { text-decoration: none; }
 .table tbody tr:hover td { background: #f9fbff; }
 .table .filename { min-width: 9rem; max-width: 18rem; overflow-wrap: anywhere; font-weight: 550; }
 .table .details { min-width: 16rem; max-width: 28rem; }
+.table .repeated-rows { min-width: 13rem; }
 .table progress { width: 7rem; accent-color: var(--primary); }
 /* Row buttons stacked in a column that stays at the table's right edge, even when the table scrolls. */
 .table .row-actions, .table th.actions-col {

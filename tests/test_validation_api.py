@@ -238,7 +238,7 @@ def test_a_partly_repeated_statement_says_how_many_rows_are_new(client: TestClie
         {"row_text": new, "txn_date": "06/04/2026", "description": "SYNTHETIC NEW CREDIT",
          "credit": "1,000.00", "balance": "8,500.00 Cr"}])))
 
-    expected = {"repeated": 1, "new": 1, "total": 2}
+    expected = {"repeated": 1, "not_duplicate": 0, "new": 1, "total": 2}
     duplicates = client.get("/api/v1/duplicates").json()
     assert len(duplicates["matches"]) == 1 and duplicates["repeated_rows"] == {str(second): expected}
     assert validation(client, second)["repeated_rows"] == expected
@@ -257,3 +257,22 @@ def test_a_partly_repeated_statement_says_how_many_rows_are_new(client: TestClie
     assert undone.status_code == 200 and undone.json()[0]["status"] == "open"
     client.post(f"/api/v1/duplicates/{match_id}/review", json={"decision": "not_duplicate"})
     assert validation(client, second)["repeated_rows"] is None
+
+
+def test_a_row_marked_not_a_duplicate_is_not_counted_as_new(client: TestClient) -> None:
+    vendor = {"row_text": "02/04/2026 NEFT SYNTHETIC VENDOR UTR123 5,000.00 5,000.00 Cr", "txn_date": "02/04/2026",
+              "description": "NEFT SYNTHETIC VENDOR UTR123", "reference_number": "UTR123", "debit": "5,000.00",
+              "balance": "5,000.00 Cr"}
+    salary = {"row_text": "05/04/2026 SYNTHETIC SALARY CREDIT 2,500.00 7,500.00 Cr", "txn_date": "05/04/2026",
+              "description": "SYNTHETIC SALARY CREDIT", "credit": "2,500.00", "balance": "7,500.00 Cr"}
+    new = {"row_text": "06/04/2026 SYNTHETIC NEW CREDIT 1,000.00 8,500.00 Cr", "txn_date": "06/04/2026",
+           "description": "SYNTHETIC NEW CREDIT", "credit": "1,000.00", "balance": "8,500.00 Cr"}
+    for rows in ([vendor, salary], [vendor, salary, new]):
+        page = "\n".join(["SYNTHETIC BANK - TEST STATEMENT", "Account No: 123456789012", *(r["row_text"] for r in rows)])
+        later = upload(client, text_pdf(page), "bank_statement")
+        process(client, FakeLlm(reply(DocumentType.BANK_STATEMENT, {
+            "account_number": field("123456789012", "Account No: 123456789012")}, rows)))
+    assert validation(client, later)["repeated_rows"] == {"repeated": 2, "not_duplicate": 0, "new": 1, "total": 3}
+    match_id = client.get("/api/v1/duplicates").json()["matches"][0]["id"]
+    client.post(f"/api/v1/duplicates/{match_id}/review", json={"decision": "not_duplicate"})
+    assert validation(client, later)["repeated_rows"] == {"repeated": 1, "not_duplicate": 1, "new": 1, "total": 3}

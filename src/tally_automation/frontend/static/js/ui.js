@@ -156,5 +156,6 @@ export function formatBytes(bytes) {
 
 /** "266 of 332 rows are already in earlier statements · 66 new", for a statement overlapping earlier uploads. */
 export function repeatedRowsText(r) {
-  return `${r.repeated} of ${r.total} rows are already in earlier statements · ${r.new} new`;
+  const genuine = r.not_duplicate ? ` · ${r.not_duplicate} marked not a duplicate` : "";
+  return `${r.repeated} of ${r.total} rows are already in earlier statements${genuine} · ${r.new} new`;
 }

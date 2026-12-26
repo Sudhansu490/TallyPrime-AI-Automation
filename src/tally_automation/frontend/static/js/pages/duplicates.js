@@ -63,15 +63,17 @@ function decisionButtons(matches) {
     node.addEventListener("click", onClick);
     return node;
   };
+  // In a group these act on several matches at once; a single one has its own buttons below.
   const many = matches.length > 1;
+  const least = many ? 2 : 1;
   const out = [];
-  if (open.length) {
+  if (open.length >= least) {
     out.push(button(many ? `All ${open.length} are duplicates` : "Duplicate", true,
       () => ask(open, "duplicate")));
     out.push(button(many ? `None are duplicates` : "Not a duplicate", false,
       () => ask(open, "not_duplicate")));
   }
-  if (decided.length) {
+  if (decided.length >= least) {
     out.push(button(many ? `Reopen all ${decided.length}` : "Reopen", false, () => ask(decided, "reopened")));
   }
   return el("div", { className: "actions" }, out);
@@ -157,7 +159,7 @@ function renderMatches(matches, repeatedRows) {
     const repeated = repeatedRows?.[first.document.id];
     if (repeated) {
       card.append(el("p", { className: "small", text: `#${first.document.id}: ${repeatedRowsText(repeated)}. ` +
-        "Only the repeated rows are listed here; the new ones are not duplicates and stay in the statement." }));
+        "The new rows are not listed here: they are not duplicates and stay in the statement." }));
     }
     if (group.length > 1 && decided !== null) {
       const latest = group.find((m) => (Date.parse(m.resolved_at) || 0) === decided);
